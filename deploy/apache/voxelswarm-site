@@ -15,6 +15,10 @@
 # Settings come from /etc/voxelswarm/apache.conf (see apache.conf.example). Per instance it keeps a state file in
 # $STATE_DIR/<slug>.state and includes $STATE_DIR/<slug>/*.conf inside the HTTPS vhost for site-specific additions
 # (redirect maps, extra aliases, Basic auth).
+#
+# A site folder owned by another user than SHARED_USER has its own PHP-FPM pool (/run/php/<owner>.sock). SHARED_USER may
+# then only create and refresh that vhost: removing, pausing and changing domains is for the administrator. An
+# administrator tool that goes through SHARED_USER drops a root-owned flag file $ADMIN_DIR/<slug> for that one call.
 set -euo pipefail
 umask 022
 
@@ -23,6 +27,9 @@ INSTANCES_ROOT=''
 FPM_SOCKET='/run/php/voxelswarm.sock'
 SERVER_IPS='127.0.0.1 ::1'
 STATE_DIR='/etc/voxelswarm/sites'
+SHARED_USER=''
+ADMIN_DIR='/run/voxelswarm-beheer'
+APACHE_SITES='/etc/apache2/sites-enabled'
 ACME_ROOT='/var/lib/voxelswarm/acme'
 PAUSED_ROOT='/var/lib/voxelswarm/paused'
 CERTBOT_EMAIL=''
@@ -68,8 +75,36 @@ resolves_here() {
     return 1
 }
 
+# The owner of an instance folder when it has its own user, else nothing.
+own_user() {
+    local owner
+    [ -n "$SHARED_USER" ] || return 0
+    owner=$(stat -c %U -- "$INSTANCES_ROOT/$1" 2>/dev/null) || return 0
+    case "$owner" in "$SHARED_USER"|root|UNKNOWN) return 0 ;; esac
+    [[ "$owner" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && echo "$owner"
+}
+socket_for() {
+    local owner
+    owner=$(own_user "$1")
+    if [ -n "$owner" ]; then echo "/run/php/$owner.sock"; else echo "$FPM_SOCKET"; fi
+}
+# Another enabled vhost that already answers for this name (a site must not take over another site's address).
+taken_by() {
+    local name=$1 slug=$2 file
+    for file in "$APACHE_SITES"/*.conf; do
+        [ -f "$file" ] && [ "$(basename "$file")" != "vs-$slug.conf" ] || continue
+        if awk -v n="$name" 'tolower($1) == "servername" || tolower($1) == "serveralias" {
+                for (i = 2; i <= NF; i++) { h = tolower($i); sub(/:[0-9]+$/, "", h); if (h == n) found = 1 } }
+            END { exit !found }' "$file"; then
+            basename "$file"
+            return 0
+        fi
+    done
+    return 1
+}
+
 render() {
-    local slug=$1 sub="$1.$BASE_DOMAIN" primary aliases name cert key root
+    local slug=$1 sub="$1.$BASE_DOMAIN" primary aliases name cert key root socket
     primary=$sub
     [ -n "$DOMAINS" ] && primary=${DOMAINS%% *}
     aliases=''
@@ -78,6 +113,7 @@ render() {
     key="/etc/letsencrypt/live/vs-$slug/privkey.pem"
     root=$ROOT
     [ "$PAUSED" = 1 ] && root=$PAUSED_ROOT
+    socket=$(socket_for "$slug")
     cat <<CONF
 # Written by voxelswarm-site for instance $slug; edits are overwritten. Additions go in $STATE_DIR/$slug/*.conf.
 <VirtualHost *:80>
@@ -109,16 +145,21 @@ $( [ -n "$aliases" ] && echo "    ServerAlias$aliases" )
     RewriteCond %{HTTP_HOST} !^$(echo "$primary" | sed 's/\./\\./g')\$ [NC]
     RewriteRule ^ https://$primary%{REQUEST_URI} [R=301,L]
 
+    Header always set Strict-Transport-Security "max-age=31536000"
+
     DocumentRoot $root
     DirectoryIndex index.php index.html
     <Directory $root>
-        Options -Indexes +FollowSymLinks
-        AllowOverride All
+        # .htaccess is written by the site itself: rewrites, headers, caching and access rules only. No handlers,
+        # variables for PHP or other options, and no symlink to a file of another user.
+        Options -Indexes -FollowSymLinks +SymLinksIfOwnerMatch
+        AllowOverride Nonfatal=Override Options=Indexes
+        AllowOverrideList RewriteEngine RewriteCond RewriteRule RewriteBase RewriteOptions DirectorySlash DirectoryIndex Require Order Allow Deny ErrorDocument Redirect RedirectMatch Header AddCharset AddType ForceType AddOutputFilterByType ExpiresActive ExpiresByType ExpiresDefault SetEnvIf
         CGIPassAuth On
         Require all granted
     </Directory>
     <FilesMatch "\.php$">
-        SetHandler "proxy:unix:$FPM_SOCKET|fcgi://localhost"
+        SetHandler "proxy:unix:$socket|fcgi://localhost"
     </FilesMatch>
     ProxyTimeout 600
 
@@ -188,6 +229,12 @@ case "$action" in
     *) die "unknown action '$action'" ;;
 esac
 valid_slug "$slug" || die "invalid slug '$slug'"
+case "$action" in
+    remove|pause|domain-add|domain-remove)
+        if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" = "$SHARED_USER" ] && [ -n "$(own_user "$slug")" ] && [ ! -f "$ADMIN_DIR/$slug" ]; then
+            die "$slug has its own user: $action is for the administrator of this server"
+        fi ;;
+esac
 mkdir -p "$ACME_ROOT" "$PAUSED_ROOT" "$STATE_DIR"
 [ -f "$PAUSED_ROOT/paused.html" ] || printf '<!doctype html><meta charset="utf-8"><title>Paused</title><p>This site is paused.</p>\n' > "$PAUSED_ROOT/paused.html"
 
@@ -226,8 +273,9 @@ case "$action" in
         www="www.$domain"
         [[ "$domain" == www.* ]] && www=''
         if [ "$action" = domain-add ]; then
+            other=$(taken_by "$domain" "$slug") && die "$domain is already served by $other"
             [[ "$names" == *" $domain "* ]] || names="$names$domain "
-            [ -n "$www" ] && [[ "$names" != *" $www "* ]] && resolves_here "$www" && names="$names$www "
+            [ -n "$www" ] && [[ "$names" != *" $www "* ]] && resolves_here "$www" && ! taken_by "$www" "$slug" >/dev/null && names="$names$www "
         else
             names=${names// $domain / }
             [ -n "$www" ] && names=${names// $www / }

@@ -55,7 +55,13 @@ class DashboardController
     private function getDirectorySize(string $path): int
     {
         $size = 0;
-        foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($path)) as $file) {
+        // A site with its own system user (its own PHP pool) is closed to the control panel: skip what may not be read.
+        $files = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::LEAVES_ONLY,
+            \RecursiveIteratorIterator::CATCH_GET_CHILD
+        );
+        foreach ($files as $file) {
             if ($file->isFile()) {
                 $size += $file->getSize();
             }

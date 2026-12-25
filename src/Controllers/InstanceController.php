@@ -185,6 +185,14 @@ class InstanceController
             Response::json(['error' => 'Instance not found'], 404);
         }
 
+        // A site with its own system user is closed to the control panel. Removing only its records would leave the
+        // files and the vhost behind, so the administrator removes such a site on the server.
+        $folder = $instance['document_root']
+            ?? (Setting::get('instances_path', SWARM_STORAGE . '/instances') . '/' . $instance['slug']);
+        if (is_dir($folder) && function_exists('posix_geteuid') && fileowner($folder) !== posix_geteuid()) {
+            Response::json(['error' => 'This site has its own system user. Remove it on the server.'], 409);
+        }
+
         // Remove custom domain routing (best-effort)
         if (!empty($instance['custom_domain'])) {
             try {
