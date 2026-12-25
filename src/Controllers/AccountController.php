@@ -6,6 +6,7 @@ namespace Swarm\Controllers;
 
 use Swarm\Helpers\Response;
 use Swarm\Middleware\Csrf;
+use Swarm\Models\Session;
 use Swarm\Models\Setting;
 
 /**
@@ -51,6 +52,7 @@ class AccountController
             }
 
             Setting::set('operator_password_hash', password_hash($_POST['new_password'], PASSWORD_BCRYPT));
+            Session::destroyOthers();
 
             \Swarm\Logger::info('swarm', 'Operator password changed');
         }

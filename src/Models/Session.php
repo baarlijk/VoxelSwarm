@@ -100,6 +100,14 @@ class Session
         Database::query("DELETE FROM operator_sessions WHERE expires_at < datetime('now')");
     }
 
+    /**
+     * End every session except the current one (after a password change).
+     */
+    public static function destroyOthers(): void
+    {
+        Database::query('DELETE FROM operator_sessions WHERE id != ?', [$_COOKIE[self::COOKIE_NAME] ?? '']);
+    }
+
     private static function destroyToken(string $token): void
     {
         Database::query('DELETE FROM operator_sessions WHERE id = ?', [$token]);
